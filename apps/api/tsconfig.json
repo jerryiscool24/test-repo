@@ -1,0 +1,16 @@
+{
+  "extends": "@boilerplate/config/tsconfig/node.json",
+  "compilerOptions": {
+    "composite": true,
+    "noEmit": false,
+    "emitDeclarationOnly": true,
+    // Declarations let apps/web typecheck AppType through a project reference, which
+    // resolves this app's own `@/` alias instead of the web app's.
+    "outDir": ".tsbuild",
+    "rootDir": ".",
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  },
+  "include": ["src", "*.config.ts"]
+}

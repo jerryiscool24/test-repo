@@ -1,0 +1,73 @@
+# Shared job setup: pnpm + Node (with the pnpm store cache), the Turborepo remote cache
+# when it is available, `.env` from the example, and a frozen-lockfile install.
+# Call it right after actions/checkout and before any turbo command. See docs/ci.md.
+name: Setup
+description: Install pnpm, Node and dependencies, and connect to the Turborepo remote cache.
+
+inputs:
+  turbo-team:
+    description: >-
+      Vercel team slug or ID (vars.TURBO_TEAM). Leave empty to run without the remote cache,
+      e.g. on fork PRs, which get neither secrets nor an OIDC token.
+    required: false
+    default: ""
+  signature-key:
+    description: Remote cache HMAC key (secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY).
+    required: false
+    default: ""
+  install:
+    description: Run `pnpm install --frozen-lockfile`.
+    required: false
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    # Reads the pnpm version from packageManager in package.json.
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+    - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      with:
+        node-version-file: .nvmrc
+        cache: pnpm
+
+    # The remote cache only makes runs faster; it must never decide whether they pass.
+    # turbo.json requires signed artifacts with a key of at least 32 bytes, and turbo fails
+    # the run when a remote cache is configured with a shorter (or empty) key. So the cache is
+    # only switched on when both the team and a valid key are present.
+    - id: remote-cache
+      name: Check remote cache configuration
+      shell: bash
+      env:
+        TEAM: ${{ inputs.turbo-team }}
+        KEY: ${{ inputs.signature-key }}
+      run: |
+        if [ -z "$TEAM" ]; then
+          echo "Turborepo remote cache off: no TURBO_TEAM (fork PR or repository variable not set)."
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+        elif [ "$(printf '%s' "$KEY" | wc -c)" -lt 32 ]; then
+          echo "::warning title=Turborepo remote cache off::TURBO_REMOTE_CACHE_SIGNATURE_KEY secret is missing or shorter than 32 bytes. See docs/ci.md."
+          echo "enabled=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "TURBO_REMOTE_CACHE_SIGNATURE_KEY=$KEY" >> "$GITHUB_ENV"
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    # Exchanges the job's GitHub OIDC token (needs `id-token: write`) for a short-lived
+    # Turborepo token and exports TURBO_TOKEN and TURBO_TEAM. No long-lived token is stored.
+    - if: steps.remote-cache.outputs.enabled == 'true'
+      uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
+      continue-on-error: true
+      with:
+        team: ${{ inputs.turbo-team }}
+
+    # The web build validates env, and `.env` is a turbo global dependency, so every CI run
+    # hashes the same file.
+    - name: Create .env from the example
+      shell: bash
+      run: cp .env.example .env
+
+    - if: inputs.install == 'true'
+      name: Install dependencies
+      shell: bash
+      run: pnpm install --frozen-lockfile

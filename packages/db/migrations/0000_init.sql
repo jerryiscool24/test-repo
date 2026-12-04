@@ -1,0 +1,2 @@
+-- Baseline migration: intentionally empty. It marks a database as initialised so the
+-- setup command can tell a fresh database (seed it) from an existing one.

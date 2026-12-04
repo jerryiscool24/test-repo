@@ -1,0 +1,117 @@
+# Production stack, as it runs on the EC2 instance (/opt/app):
+#   nginx    web image: static app, /api proxy, TLS, rate limiting (host ports 80/443)
+#   api      API image, non-root, config from SSM at start
+#   migrate  API image running dist/migrate.mjs once; the API starts only after it succeeds
+#   certbot  issues and renews the Let's Encrypt certificate for TLS_DOMAIN
+#
+# Required env (the deploy writes them to /opt/app/.env):
+#   API_IMAGE, WEB_IMAGE  full image references, e.g. <ecr>/boilerplate/api:<git-sha>
+#   IMAGE_TAG             the git SHA (Sentry release)
+#   APP_ENV               staging | production (SSM path and log group)
+#   AWS_REGION
+#   TLS_DOMAIN, TLS_EMAIL certificate domain and Let's Encrypt account email
+#   CSP_CONNECT_SRC       the S3 bucket origin the browser uploads to (presigned PUTs),
+#                         https://<bucket>.s3.<region>.amazonaws.com; added to the CSP
+#                         connect-src (space-separate several sources)
+# Optional: STACK_PREFIX (default boilerplate), ACME_SERVER (Let's Encrypt staging:
+# https://acme-staging-v02.api.letsencrypt.org/directory).
+#
+# Secrets never live here or in the images: the API and migrate load DATABASE_URL,
+# SENTRY_DSN, etc. from SSM Parameter Store under /<STACK_PREFIX>/<APP_ENV>/. The S3
+# settings (S3_BUCKET, S3_REGION) come from SSM too; S3 credentials are the instance role.
+# Run it locally (no AWS) with: pnpm prod:up (see infra/compose.local.yaml).
+name: boilerplate
+
+x-logging: &logging
+  driver: awslogs
+  options:
+    awslogs-region: ${AWS_REGION:?set AWS_REGION}
+    awslogs-group: /${STACK_PREFIX:-boilerplate}/${APP_ENV:?set APP_ENV}/containers
+    awslogs-create-group: "false"
+    tag: "{{.Name}}"
+
+x-api-environment: &api-environment
+  NODE_ENV: production
+  SSM_PARAMETER_PATH: /${STACK_PREFIX:-boilerplate}/${APP_ENV}
+  AWS_REGION: ${AWS_REGION}
+  SENTRY_ENVIRONMENT: ${APP_ENV}
+  SENTRY_RELEASE: ${IMAGE_TAG:?set IMAGE_TAG}
+
+services:
+  migrate:
+    image: ${API_IMAGE:?set API_IMAGE}
+    command: ["node", "--enable-source-maps", "dist/migrate.mjs"]
+    environment: *api-environment
+    restart: "no"
+    logging: *logging
+
+  api:
+    image: ${API_IMAGE}
+    init: true
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    environment: *api-environment
+    logging: *logging
+
+  nginx:
+    image: ${WEB_IMAGE:?set WEB_IMAGE}
+    init: true
+    restart: unless-stopped
+    depends_on:
+      - api
+    environment:
+      TLS_DOMAIN: ${TLS_DOMAIN:-}
+      CSP_CONNECT_SRC: ${CSP_CONNECT_SRC:?set CSP_CONNECT_SRC to the S3 bucket origin}
+    ports:
+      - "80:8080"
+      - "443:8443"
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - certbot-www:/var/www/certbot
+    logging: *logging
+
+  # Gets the first certificate (retrying until DNS points here), then tries renewal
+  # twice a day. Nginx notices new certificates on its own (nginx-site.sh) and reloads.
+  # Idles when TLS_DOMAIN is empty. Runs as uid 101, like Nginx, so both can
+  # use the shared volumes (created with that owner by the web image).
+  certbot:
+    image: certbot/certbot:v5.10.0
+    user: "101:101"
+    restart: on-failure
+    depends_on:
+      - nginx
+    environment:
+      TLS_DOMAIN: ${TLS_DOMAIN:-}
+      TLS_EMAIL: ${TLS_EMAIL:-}
+      ACME_SERVER: ${ACME_SERVER:-https://acme-v02.api.letsencrypt.org/directory}
+      ACME_EXTRA_ARGS: ${ACME_EXTRA_ARGS:-}
+      RENEW_INTERVAL: ${RENEW_INTERVAL:-12h}
+    volumes:
+      - letsencrypt:/etc/letsencrypt
+      - certbot-www:/var/www/certbot
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ -z "$${TLS_DOMAIN}" ]; then
+          echo "certbot: TLS_DOMAIN is not set, TLS disabled"
+          # Stay up (idle) so `docker compose up --wait` treats the stack as running.
+          while :; do sleep 86400; done
+        fi
+        args="--config-dir /etc/letsencrypt --work-dir /tmp/certbot/work --logs-dir /tmp/certbot/logs --non-interactive --server $${ACME_SERVER} $${ACME_EXTRA_ARGS}"
+        until [ -s "/etc/letsencrypt/live/$${TLS_DOMAIN}/fullchain.pem" ]; do
+          certbot certonly $$args --webroot -w /var/www/certbot -d "$${TLS_DOMAIN}" \
+            --email "$${TLS_EMAIL}" --agree-tos --no-eff-email \
+            || { echo "certbot: issuance failed, retrying in 60s"; sleep 60; }
+        done
+        while :; do
+          sleep "$${RENEW_INTERVAL}"
+          certbot renew $$args || echo "certbot: renewal failed, retrying later"
+        done
+    logging: *logging
+
+volumes:
+  letsencrypt:
+  certbot-www:

@@ -1,0 +1,12 @@
+packages:
+  - apps/*
+  - packages/*
+  - infra/cdk
+  - e2e
+
+# Dependency install scripts are opt-in. esbuild ships its binary as an optional
+# platform package, so its postinstall check is not needed. lefthook's postinstall
+# installs the git hooks defined in lefthook.yml.
+allowBuilds:
+  esbuild: false
+  lefthook: true

@@ -1,0 +1,138 @@
+# Every push to main: all PR checks and the end-to-end suite, then arm64 images pushed to ECR tagged with the git SHA,
+# then a deploy to staging, then the SAME tag to production once a required reviewer approves
+# the `production` GitHub Environment. No rebuild between environments. See docs/deploy.md.
+name: Main
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  TURBO_TELEMETRY_DISABLED: "1"
+
+jobs:
+  checks:
+    name: PR checks
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+
+  e2e:
+    name: End-to-end tests
+    uses: ./.github/workflows/e2e.yml
+    permissions:
+      contents: read
+
+  images:
+    name: Build ${{ matrix.image }} image
+    needs: [checks, e2e]
+    # Native arm64 runner. Where it isn't available, set the ARM64_RUNNER repository variable
+    # to an x64 runner (e.g. ubuntu-latest): the build then emulates arm64 with QEMU (slower).
+    runs-on: ${{ vars.ARM64_RUNNER || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        image: [api, web]
+    env:
+      IMAGE: ${{ matrix.image }}
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The region and stack prefix are set once, in infra/cdk/cdk.json.
+      - name: Read AWS settings
+        id: cdk
+        run: |
+          echo "region=$(jq -er .context.region infra/cdk/cdk.json)" >> "$GITHUB_OUTPUT"
+          echo "prefix=$(jq -er .context.stackPrefix infra/cdk/cdk.json)" >> "$GITHUB_OUTPUT"
+
+      # Short-lived credentials for the CDK deploy role through GitHub OIDC. No AWS keys.
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: images-${{ github.run_id }}
+          aws-region: ${{ steps.cdk.outputs.region }}
+
+      - if: runner.arch != 'ARM64'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build and push
+        env:
+          REGION: ${{ steps.cdk.outputs.region }}
+          PREFIX: ${{ steps.cdk.outputs.prefix }}
+          # Public, baked into the web bundle (one image serves both environments).
+          VITE_SENTRY_DSN: ${{ vars.VITE_SENTRY_DSN }}
+          # Optional source map upload.
+          SENTRY_ORG: ${{ vars.SENTRY_ORG }}
+          SENTRY_PROJECT: ${{ vars.SENTRY_PROJECT }}
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+        run: |
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          registry="$account.dkr.ecr.$REGION.amazonaws.com"
+          repository="$PREFIX/$IMAGE"
+
+          # Tags are immutable in ECR: a re-run keeps the image that is already there.
+          count="$(aws ecr batch-get-image --repository-name "$repository" \
+            --image-ids "imageTag=$IMAGE_TAG" --query 'length(images)' --output text)"
+          if [ "$count" != "0" ]; then
+            echo "$repository:$IMAGE_TAG is already in ECR, skipping the build."
+            exit 0
+          fi
+
+          aws ecr get-login-password --region "$REGION" \
+            | docker login --username AWS --password-stdin "$registry"
+
+          args=(
+            --platform linux/arm64
+            --file "docker/$IMAGE.Dockerfile"
+            --build-arg "SENTRY_RELEASE=$IMAGE_TAG"
+            --tag "$registry/$repository:$IMAGE_TAG"
+            --provenance=false
+            --push
+          )
+          if [ "$IMAGE" = "web" ]; then args+=(--build-arg "VITE_SENTRY_DSN=$VITE_SENTRY_DSN"); fi
+          if [ -n "$SENTRY_AUTH_TOKEN" ] && [ -n "$SENTRY_ORG" ] && [ -n "$SENTRY_PROJECT" ]; then
+            args+=(
+              --build-arg "SENTRY_ORG=$SENTRY_ORG"
+              --build-arg "SENTRY_PROJECT=$SENTRY_PROJECT"
+              --secret id=sentry_auth_token,env=SENTRY_AUTH_TOKEN
+            )
+          fi
+          docker buildx build "${args[@]}" .
+
+  deploy-staging:
+    name: Staging
+    needs: images
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: staging
+      image-tag: ${{ github.sha }}
+
+  # Waits for a required reviewer on the `production` GitHub Environment (docs/deploy.md).
+  deploy-production:
+    name: Production
+    needs: deploy-staging
+    uses: ./.github/workflows/deploy.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      environment: production
+      image-tag: ${{ github.sha }}

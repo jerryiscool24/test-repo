@@ -1,0 +1,4 @@
+# Rendered by the image entrypoint (envsubst) to conf.d/resolver.conf. NGINX_LOCAL_RESOLVERS
+# is read from /etc/resolv.conf (Docker's embedded DNS), so proxy_pass with a variable can
+# resolve the api service name at request time.
+resolver ${NGINX_LOCAL_RESOLVERS} valid=10s ipv6=off;

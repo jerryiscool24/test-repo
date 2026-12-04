@@ -1,0 +1,132 @@
+# Local development stack: `cp .env.example .env && docker compose up`.
+# Infrastructure only (run the apps on the host with `pnpm dev`):
+#   docker compose up -d postgres minio minio-init mailpit
+# or stop the app containers of a running stack: `docker compose stop api web`.
+# On the host, apply migrations and seed with `pnpm db:setup` (Compose runs it for you
+# in the db-setup service; the seed only happens while the database is fresh).
+# Host ports come from .env so they can be moved when something else holds them.
+name: boilerplate
+
+x-app: &app
+  build:
+    context: .
+    dockerfile: docker/dev.Dockerfile
+  init: true
+  restart: unless-stopped
+
+x-app-volumes: &app-volumes
+  - .:/app
+  # Linux node_modules live in container volumes so the host's never leak in.
+  - /app/node_modules
+  - /app/apps/api/node_modules
+  - /app/apps/web/node_modules
+  - /app/packages/config/node_modules
+  - /app/packages/db/node_modules
+  - /app/packages/shared/node_modules
+
+# Containers reach Postgres by service name, not through the host port.
+x-database-url: &database-url postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # Postgres 18+ keeps versioned data directories under /var/lib/postgresql.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  minio:
+    # MinIO no longer publishes images to Docker Hub or Quay; Chainguard builds it
+    # from source. Pinned by digest because only the `latest` tag is free.
+    image: cgr.dev/chainguard/minio@sha256:482c1279e6609a7e874c2e95f9de0968b33573c26cd12cf966fd343be0b83589
+    # The image runs as a non-root user that can't write to a fresh volume.
+    user: root
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+    ports:
+      - "${MINIO_PORT:-9000}:9000"
+      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio-data:/data
+
+  # Creates the bucket, then exits. Retries until MinIO accepts connections.
+  minio-init:
+    image: cgr.dev/chainguard/minio-client@sha256:c5a94c0cb2eab48679e17eeae0fd9aeb359cc96ca220d4d2b5c7e0c1e1ee3b1e
+    depends_on:
+      - minio
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    command: ["mb", "--ignore-existing", "local/${S3_BUCKET:?set S3_BUCKET in .env}"]
+    restart: on-failure
+
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    ports:
+      - "${MAILPIT_SMTP_PORT:-1025}:1025"
+      - "${MAILPIT_UI_PORT:-8025}:8025"
+
+  # Applies migrations, seeds demo data while the database is fresh (first `up`), exits.
+  db-setup:
+    <<: *app
+    command: ["pnpm", "--filter", "@boilerplate/db", "setup:db"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: *database-url
+    volumes: *app-volumes
+
+  api:
+    <<: *app
+    command: ["pnpm", "--filter", "@boilerplate/api", "dev"]
+    depends_on:
+      db-setup:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_started
+      mailpit:
+        condition: service_started
+    environment:
+      # Inside the container the API always listens on 3000; API_PORT is the host port.
+      API_PORT: "3000"
+      DATABASE_URL: *database-url
+      # The browser reaches the app through the web container's published port.
+      APP_URL: http://localhost:${WEB_PORT:-5173}
+      MAIL_TRANSPORT: smtp
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      # The API calls MinIO by service name; presigned URLs must use the host port the
+      # browser reaches.
+      S3_ENDPOINT: http://minio:9000
+      S3_PUBLIC_ENDPOINT: http://localhost:${MINIO_PORT:-9000}
+    ports:
+      - "${API_PORT:-3000}:3000"
+    volumes: *app-volumes
+
+  web:
+    <<: *app
+    command: ["pnpm", "--filter", "@boilerplate/web", "dev", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
+    depends_on:
+      - api
+    environment:
+      API_PROXY_TARGET: http://api:3000
+    ports:
+      - "${WEB_PORT:-5173}:5173"
+    volumes: *app-volumes
+
+volumes:
+  postgres-data:
+  minio-data:

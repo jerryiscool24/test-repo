@@ -1,0 +1,52 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "globalDependencies": [".env", ".env.example"],
+  "globalEnv": ["NODE_ENV"],
+  "remoteCache": {
+    "signature": true
+  },
+  "futureFlags": {
+    "longerSignatureKey": true
+  },
+  "tasks": {
+    "build": {
+      "dependsOn": ["^build"],
+      "env": ["VITE_*", "SENTRY_ORG", "SENTRY_PROJECT", "SENTRY_RELEASE", "SENTRY_URL"],
+      "passThroughEnv": ["SENTRY_AUTH_TOKEN"],
+      "outputs": ["dist/**"]
+    },
+    "dev": {
+      "cache": false,
+      "persistent": true,
+      "passThroughEnv": [
+        "API_*",
+        "VITE_*",
+        "DATABASE_URL",
+        "LOG_LEVEL",
+        "APP_URL",
+        "BETTER_AUTH_SECRET",
+        "TRUSTED_ORIGINS",
+        "GOOGLE_*",
+        "MAIL_*",
+        "SMTP_*",
+        "SES_*",
+        "SENTRY_*",
+        "S3_*"
+      ]
+    },
+    "lint": {},
+    "//#lint:root": {},
+    "typecheck": {
+      "dependsOn": ["^typecheck"]
+    },
+    "//#typecheck:root": {},
+    "test": {},
+    "//#test:root": {},
+    "synth": {
+      "outputs": ["cdk.out/**"]
+    },
+    "test:integration": {
+      "passThroughEnv": ["DATABASE_URL", "S3_*"]
+    }
+  }
+}

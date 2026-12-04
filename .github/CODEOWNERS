@@ -1,0 +1,10 @@
+# Reviewers requested automatically for each path. The last matching pattern wins.
+# Replace these with your team, e.g. `* @your-org/your-team`.
+# Docs: https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners
+
+*                 @jerryiscool24
+
+# /apps/web/      @your-org/frontend
+# /apps/api/      @your-org/backend
+# /infra/         @your-org/platform
+# /.github/       @your-org/platform

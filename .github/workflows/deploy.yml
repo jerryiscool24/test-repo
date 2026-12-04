@@ -1,0 +1,73 @@
+# Deploys an image tag that is already in ECR to one environment through SSM Run Command:
+# migrate container first (the deploy stops if it fails), then `docker compose pull` + `up`.
+# Called by main.yml (staging, then production). Run it by hand to roll back:
+#   gh workflow run deploy.yml -f environment=staging -f image-tag=<previous git SHA>
+# See docs/deploy.md.
+name: Deploy
+run-name: Deploy ${{ inputs.image-tag }} to ${{ inputs.environment }}
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        type: string
+        required: true
+      image-tag:
+        type: string
+        required: true
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy to
+        type: choice
+        options: [staging, production]
+        required: true
+      image-tag:
+        description: Full git SHA of a commit whose images are already in ECR
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# One deploy per environment at a time; a newer pending deploy replaces an older pending one.
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    # Production has required reviewers: the job waits here for an approval.
+    environment:
+      name: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # The compose file and deploy scripts come from the commit the images were built from,
+      # so a rollback also rolls back the compose file.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.image-tag }}
+          persist-credentials: false
+
+      - name: Read AWS settings
+        id: cdk
+        run: echo "region=$(jq -er .context.region infra/cdk/cdk.json)" >> "$GITHUB_OUTPUT"
+
+      # Short-lived credentials for the CDK deploy role through GitHub OIDC. No AWS keys.
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          role-session-name: deploy-${{ inputs.environment }}-${{ github.run_id }}
+          aws-region: ${{ steps.cdk.outputs.region }}
+
+      - name: Migrate and roll out
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          IMAGE_TAG: ${{ inputs.image-tag }}
+          TLS_EMAIL: ${{ vars.TLS_EMAIL }}
+        run: infra/deploy/deploy.sh "$ENVIRONMENT" "$IMAGE_TAG"

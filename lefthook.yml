@@ -1,0 +1,22 @@
+# Git hooks, installed by lefthook's postinstall on `pnpm install`.
+# Docs: https://lefthook.dev/configuration/
+# Skip once with `LEFTHOOK=0 git commit ...` (CI still checks everything).
+
+pre-commit:
+  jobs:
+    - name: biome
+      glob: "*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,json,jsonc,css}"
+      run: pnpm exec biome check --write --no-errors-on-unmatched --files-ignore-unknown=true {staged_files}
+      stage_fixed: true
+
+pre-push:
+  jobs:
+    - name: typecheck
+      run: pnpm typecheck
+
+commit-msg:
+  jobs:
+    - name: commitlint
+      # .lefthook/commit-msg/commitlint.sh: runs `commitlint --edit` on the message file.
+      script: commitlint.sh
+      runner: sh

@@ -1,0 +1,58 @@
+# Exercises Certbot issuance and renewal locally, against Pebble (Let's Encrypt's test
+# ACME server) instead of Let's Encrypt, which cannot reach a laptop:
+#   pnpm prod:tls-test
+# Nginx answers as app.test on the Compose network; Pebble validates the HTTP-01
+# challenge through it, Certbot stores the certificate, and Nginx switches to HTTPS on
+# its own. Check it (the certificate issuer is Pebble):
+#   curl -k --resolve app.test:8443:127.0.0.1 https://app.test:8443/api/health
+# Force a renewal and watch Nginx reload the new certificate:
+#   docker compose ... exec certbot sh -c 'certbot renew --force-renewal --no-random-sleep-on-renew --config-dir /etc/letsencrypt \
+#     --work-dir /tmp/certbot/work --logs-dir /tmp/certbot/logs --no-verify-ssl'
+# Real deployments use Let's Encrypt; for its staging CA set
+# ACME_SERVER=https://acme-staging-v02.api.letsencrypt.org/directory instead.
+services:
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:2.10.3
+    command: ["-config", "/etc/pebble/config.json"]
+    environment:
+      PEBBLE_VA_NOSLEEP: "1"
+    configs:
+      - source: pebble-config
+        target: /etc/pebble/config.json
+
+  nginx:
+    environment:
+      TLS_DOMAIN: app.test
+      CERT_CHECK_INTERVAL: "5"
+    networks:
+      default:
+        aliases:
+          - app.test
+
+  certbot:
+    depends_on:
+      - pebble
+    environment:
+      TLS_DOMAIN: app.test
+      TLS_EMAIL: admin@app.test
+      ACME_SERVER: https://pebble:14000/dir
+      # Pebble serves its API with a self-signed test certificate.
+      ACME_EXTRA_ARGS: --no-verify-ssl
+
+configs:
+  pebble-config:
+    content: |
+      {
+        "pebble": {
+          "listenAddress": "0.0.0.0:14000",
+          "managementListenAddress": "0.0.0.0:15000",
+          "certificate": "/test/certs/localhost/cert.pem",
+          "privateKey": "/test/certs/localhost/key.pem",
+          "httpPort": 8080,
+          "tlsPort": 8443,
+          "ocspResponderURL": "",
+          "externalAccountBindingRequired": false,
+          "retryAfter": { "authz": 1, "order": 1 },
+          "profiles": { "default": { "description": "default", "validityPeriod": 7776000 } }
+        }
+      }

@@ -1,0 +1,114 @@
+# PR checks. Every task runs through Turborepo, limited to workspaces affected by the PR,
+# and replays unchanged tasks from the Vercel Remote Cache. See docs/ci.md.
+# main.yml reuses this workflow (workflow_call) before building images; there every task
+# runs (no --affected), mostly as cache hits.
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TURBO_TELEMETRY_DISABLED: "1"
+
+jobs:
+  checks:
+    name: Lint, typecheck, test, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      # OIDC sign-in to the Turborepo remote cache.
+      id-token: write
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # `turbo run --affected` compares the PR's base commit with the checked-out merge commit.
+      TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha }}
+      # Only PRs are limited to affected workspaces; main (workflow_call) checks everything.
+      AFFECTED: ${{ github.event_name == 'pull_request' && '--affected' || '' }}
+    steps:
+      # --affected needs the history between base and head; a blobless clone keeps it cheap.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup
+        with:
+          # Fork PRs get no secrets or OIDC token: run without the remote cache.
+          turbo-team: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.TURBO_TEAM || '' }}
+          signature-key: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
+
+      - name: Lint (Biome)
+        run: pnpm exec turbo run lint //#lint:root $AFFECTED
+
+      - name: Typecheck
+        run: pnpm exec turbo run typecheck //#typecheck:root $AFFECTED
+
+      - name: Unit tests
+        run: pnpm exec turbo run test //#test:root $AFFECTED
+
+      # Storage integration tests need an S3 API. Not a service container: the MinIO
+      # image needs a command (`server /data`), which services can't pass. Same image as
+      # compose.yaml. The tests create their own bucket.
+      - name: Start MinIO
+        run: >-
+          docker run -d --name minio -p 9000:9000
+          -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin
+          cgr.dev/chainguard/minio@sha256:482c1279e6609a7e874c2e95f9de0968b33573c26cd12cf966fd343be0b83589
+          server /data
+
+      - name: Integration tests
+        run: pnpm exec turbo run test:integration $AFFECTED
+        env:
+          # The postgres superuser has CREATEDB, which the per-test databases need.
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          S3_ENDPOINT: http://localhost:9000
+          S3_ACCESS_KEY_ID: minioadmin
+          S3_SECRET_ACCESS_KEY: minioadmin
+
+      - name: Build
+        run: pnpm exec turbo run build $AFFECTED
+
+      # Infrastructure: synthesizes the CDK app (no AWS credentials needed). Its assertion and
+      # snapshot tests ran with the unit tests above. Both only run when infra/cdk is affected.
+      - name: CDK synth
+        run: pnpm exec turbo run synth $AFFECTED
+
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup
+        with:
+          install: "false"
+
+      # Reports every advisory but fails only on high or critical ones.
+      - name: pnpm audit
+        run: pnpm audit --audit-level high

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "schedule:weekly", "group:allNonMajor", ":semanticCommits"],
+  "semanticCommitType": "build",
+  "semanticCommitScope": "deps",
+  "minimumReleaseAge": "3 days",
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on monday"]
+  },
+  "packageRules": [
+    {
+      "description": "Keep .nvmrc, engines and Docker base images on the same Node version",
+      "matchDepNames": ["node"],
+      "groupName": "node"
+    }
+  ]
+}

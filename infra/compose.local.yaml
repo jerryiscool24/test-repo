@@ -1,0 +1,116 @@
+# Runs the production stack on a laptop with the same images, minus AWS:
+#   pnpm prod:up     (builds the images, starts everything, http://localhost:8080)
+#   pnpm prod:down   (stops it and deletes its volumes)
+# Layered on compose.production.yaml with values from infra/local.env. Differences from
+# production: a local Postgres instead of RDS, MinIO instead of S3 (host port 9010),
+# Mailpit instead of SES (UI on host port 8026), config from env instead of SSM, logs to
+# Docker instead of CloudWatch, and Nginx on host ports 8080/8443 instead of 80/443.
+name: boilerplate-prod-local
+
+x-local-logging: &local-logging !override
+  driver: json-file
+
+x-local-api-environment: &local-api-environment
+  SSM_PARAMETER_PATH: ""
+  DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  # In production these come from SSM (infra/cdk/src/ssm-parameters.ts).
+  APP_URL: http://localhost:${PROD_HTTP_PORT:-8080}
+  BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET}
+  MAIL_FROM: ${MAIL_FROM:?set MAIL_FROM}
+  MAIL_TRANSPORT: smtp
+  SMTP_HOST: mailpit
+  SMTP_PORT: "1025"
+  # The API reaches MinIO by service name; presigned URLs carry the host port the
+  # browser uses (also in CSP_CONNECT_SRC, infra/local.env).
+  S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET}
+  S3_REGION: us-east-1
+  S3_ENDPOINT: http://minio:9000
+  S3_PUBLIC_ENDPOINT: http://localhost:${PROD_MINIO_PORT:-9010}
+  S3_FORCE_PATH_STYLE: "true"
+  S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER}
+  S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD}
+
+services:
+  postgres:
+    image: postgres:18.7-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB}
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Same images as compose.yaml (see the notes there).
+  minio:
+    image: cgr.dev/chainguard/minio@sha256:482c1279e6609a7e874c2e95f9de0968b33573c26cd12cf966fd343be0b83589
+    user: root
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    ports:
+      - "${PROD_MINIO_PORT:-9010}:9000"
+    volumes:
+      - minio-data:/data
+
+  # Creates the bucket, then exits. Retries until MinIO accepts connections.
+  minio-init:
+    image: cgr.dev/chainguard/minio-client@sha256:c5a94c0cb2eab48679e17eeae0fd9aeb359cc96ca220d4d2b5c7e0c1e1ee3b1e
+    depends_on:
+      - minio
+    environment:
+      MC_HOST_local: http://${MINIO_ROOT_USER}:${MINIO_ROOT_PASSWORD}@minio:9000
+    command: ["mb", "--ignore-existing", "local/${S3_BUCKET}"]
+    restart: on-failure
+
+  mailpit:
+    image: axllent/mailpit:v1.34.1
+    ports:
+      - "${PROD_MAILPIT_UI_PORT:-8026}:8025"
+
+  migrate:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment: *local-api-environment
+    logging: *local-logging
+
+  api:
+    # Same build as migrate (one image); listed here too so Compose never tries to pull it.
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment: *local-api-environment
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    logging: *local-logging
+
+  nginx:
+    build:
+      context: ..
+      dockerfile: docker/web.Dockerfile
+      args:
+        VITE_SENTRY_DSN: ${VITE_SENTRY_DSN:-}
+    ports: !override
+      - "${PROD_HTTP_PORT:-8080}:8080"
+      - "${PROD_HTTPS_PORT:-8443}:8443"
+    logging: *local-logging
+
+  certbot:
+    logging: *local-logging
+
+volumes:
+  postgres-data:
+  minio-data:

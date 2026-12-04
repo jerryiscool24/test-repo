@@ -1,0 +1,119 @@
+# Template smoke test: proves the template still produces working projects. Each job copies the
+# repository's files (what "Use this template" copies), runs the init command on the copy, with
+# and without the example feature, then runs the whole pipeline on the result: install, lint,
+# typecheck, unit and integration tests, build, and the production Docker images.
+# Template-only: the init command deletes this workflow from new projects.
+name: Template
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: template-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  TURBO_TELEMETRY_DISABLED: "1"
+
+jobs:
+  smoke:
+    name: Init a project (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: with example
+            init-args: ""
+          - variant: without example
+            init-args: --no-example
+    services:
+      postgres:
+        image: postgres:18.7-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: template
+          persist-credentials: false
+
+      # Committed files only, into the workspace root, so the copy is laid out like a new repo.
+      - name: Copy the template
+        run: |
+          git -C template archive --format=tar HEAD | tar -x -C "$GITHUB_WORKSPACE"
+          rm -rf template
+
+      # No remote cache: a renamed project hashes differently anyway. No install here: init
+      # renames the packages in the lockfile, then installs and runs the Biome fixes itself.
+      - uses: ./.github/actions/setup
+        with:
+          install: "false"
+
+      - name: Init
+        run: node scripts/init/init.ts smoke-app --repo example-org/smoke-app ${{ matrix.init-args }}
+
+      # A commit of the fresh project, so the build can be checked for changed generated files.
+      - name: Commit the initialized project
+        run: |
+          git init --quiet
+          git add --all
+          git -c user.name=ci -c user.email=ci@example.com commit --quiet --message "chore: initialize smoke-app"
+
+      # Proves the renamed lockfile is consistent (init's own install already ran).
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Unit tests
+        run: pnpm test
+
+      # Same MinIO as ci.yml (see the note there).
+      - name: Start MinIO
+        run: >-
+          docker run -d --name minio -p 9000:9000
+          -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin
+          cgr.dev/chainguard/minio@sha256:482c1279e6609a7e874c2e95f9de0968b33573c26cd12cf966fd343be0b83589
+          server /data
+
+      - name: Integration tests
+        run: pnpm test:integration
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
+          S3_ENDPOINT: http://localhost:9000
+          S3_ACCESS_KEY_ID: minioadmin
+          S3_SECRET_ACCESS_KEY: minioadmin
+
+      - name: Build
+        run: pnpm build
+
+      # The build regenerates the web route tree; init must leave it as the generator would.
+      - name: Generated files are up to date
+        run: |
+          git status --porcelain
+          test -z "$(git status --porcelain)"
+
+      - name: Build the api image
+        run: docker build --file docker/api.Dockerfile --tag smoke-app-api:ci .
+
+      - name: Build the web image
+        run: docker build --file docker/web.Dockerfile --tag smoke-app-web:ci .

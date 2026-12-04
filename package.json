@@ -1,0 +1,44 @@
+{
+  "name": "boilerplate",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.25.1",
+  "engines": {
+    "node": ">=26.14.0 <27",
+    "pnpm": ">=12.25.1"
+  },
+  "scripts": {
+    "dev": "turbo run dev",
+    "build": "turbo run build",
+    "lint": "turbo run lint //#lint:root",
+    "lint:root": "biome check --files-ignore-unknown=true *.json *.ts .release-please-manifest.json .env.example .claude/settings.json scripts infra/deploy",
+    "typecheck": "turbo run typecheck //#typecheck:root",
+    "typecheck:root": "tsc --noEmit",
+    "test": "turbo run test //#test:root",
+    "test:root": "vitest run",
+    "test:integration": "turbo run test:integration",
+    "test:e2e": "pnpm --filter @boilerplate/e2e test:e2e",
+    "db:generate": "pnpm --filter @boilerplate/db generate",
+    "db:migrate": "pnpm --filter @boilerplate/db migrate",
+    "db:seed": "pnpm --filter @boilerplate/db seed",
+    "db:setup": "pnpm --filter @boilerplate/db setup:db",
+    "prod:up": "docker compose -f infra/compose.production.yaml -f infra/compose.local.yaml --env-file infra/local.env up --build --detach --wait",
+    "prod:tls-test": "docker compose -f infra/compose.production.yaml -f infra/compose.local.yaml --env-file infra/local.env -f infra/compose.tls-test.yaml up --build --detach --wait",
+    "prod:down": "docker compose -f infra/compose.production.yaml -f infra/compose.local.yaml --env-file infra/local.env -f infra/compose.tls-test.yaml down --volumes",
+    "format": "biome check --write .",
+    "init:project": "node scripts/init/init.ts",
+    "doctor": "node scripts/doctor/doctor.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.9",
+    "@boilerplate/config": "workspace:*",
+    "@commitlint/cli": "21.3.0",
+    "@types/node": "26.6.11",
+    "lefthook": "2.2.4",
+    "turbo": "2.11.13",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2",
+    "yaml": "2.9.1"
+  }
+}
